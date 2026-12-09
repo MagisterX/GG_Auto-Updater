@@ -10,6 +10,9 @@
 #ifdef _WIN32
 #include <direct.h>
 #include <conio.h>
+#include <windows.h>
+#include <winhttp.h>
+#pragma comment(lib, "winhttp.lib")
 #define POPEN _popen
 #define PCLOSE _pclose
 #define MKDIR(dir) _mkdir(dir)
@@ -31,6 +34,77 @@ typedef struct {
     uint64_t fetch_start;
     uint64_t fetch_end;
 } PatchTask;
+
+bool use_winhttp = false;
+#ifdef _WIN32
+
+uint8_t* winhttp_request(const char* method, const char* url, const char* headers,
+                         const char* body, size_t* out_len, uint64_t* out_content_len, bool* out_range_ok) {
+    wchar_t wurl[1024], whost[256], wpath[768], wmethod[16], wheaders[512];
+    MultiByteToWideChar(CP_UTF8, 0, url, -1, wurl, 1024);
+    MultiByteToWideChar(CP_UTF8, 0, method, -1, wmethod, 16);
+
+    URL_COMPONENTS uc = { sizeof(uc) };
+    uc.lpszHostName = whost; uc.dwHostNameLength = 256;
+    uc.lpszUrlPath = wpath; uc.dwUrlPathLength = 768;
+    if (!WinHttpCrackUrl(wurl, 0, 0, &uc)) return NULL;
+
+    HINTERNET hSession = WinHttpOpen(L"GGAU/1.0", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, NULL, NULL, 0);
+    if (!hSession) return NULL;
+    HINTERNET hConnect = WinHttpConnect(hSession, whost, uc.nPort, 0);
+    if (!hConnect) { WinHttpCloseHandle(hSession); return NULL; }
+
+    DWORD flags = (uc.nScheme == INTERNET_SCHEME_HTTPS) ? WINHTTP_FLAG_SECURE : 0;
+    HINTERNET hRequest = WinHttpOpenRequest(hConnect, wmethod, wpath, NULL, NULL, NULL, flags);
+    if (!hRequest) { WinHttpCloseHandle(hConnect); WinHttpCloseHandle(hSession); return NULL; }
+
+    if (headers) {
+        MultiByteToWideChar(CP_UTF8, 0, headers, -1, wheaders, 512);
+        WinHttpAddRequestHeaders(hRequest, wheaders, -1L, WINHTTP_ADDREQ_FLAG_ADD);
+    }
+
+    DWORD body_len = body ? (DWORD)strlen(body) : 0;
+    BOOL ok = WinHttpSendRequest(hRequest, WINHTTP_NO_ADDITIONAL_HEADERS, 0, (LPVOID)body, body_len, body_len, 0) &&
+              WinHttpReceiveResponse(hRequest, NULL);
+
+    uint8_t* buf = NULL;
+    size_t len = 0, cap = 65536;
+
+    if (ok) {
+        if (out_content_len) {
+            wchar_t cl_buf[64]; DWORD sz = sizeof(cl_buf);
+            if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_CONTENT_LENGTH, NULL, cl_buf, &sz, NULL))
+                *out_content_len = _wcstoui64(cl_buf, NULL, 10);
+        }
+        if (out_range_ok) {
+            wchar_t ar_buf[64]; DWORD sz = sizeof(ar_buf);
+            if (WinHttpQueryHeaders(hRequest, WINHTTP_QUERY_ACCEPT_RANGES, NULL, ar_buf, &sz, NULL) && wcsstr(ar_buf, L"bytes"))
+                *out_range_ok = true;
+        }
+        if (strcmp(method, "HEAD") != 0) {
+            buf = (uint8_t*)malloc(cap);
+            DWORD avail = 0, read_bytes = 0;
+            while (buf && WinHttpQueryDataAvailable(hRequest, &avail) && avail > 0) {
+                if (len + avail + 1 > cap) {
+                    cap = (len + avail + 1) * 2;
+                    uint8_t* nb = (uint8_t*)realloc(buf, cap);
+                    if (!nb) { free(buf); buf = NULL; break; }
+                    buf = nb;
+                }
+                if (!WinHttpReadData(hRequest, buf + len, avail, &read_bytes)) break;
+                len += read_bytes;
+            }
+            if (buf) buf[len] = '\0';
+        }
+    }
+
+    WinHttpCloseHandle(hRequest);
+    WinHttpCloseHandle(hConnect);
+    WinHttpCloseHandle(hSession);
+    if (out_len) *out_len = len;
+    return buf;
+}
+#endif
 
 // Рекурсивное создание директорий для пути вида "dir1/dir2/file.ext"
 void ensure_parent_dirs(const char *filepath) {
@@ -96,14 +170,26 @@ uint8_t* run_curl_binary(const char *cmd, size_t *out_len) {
 
 // 1. Получение актуальной ссылки windows_url с API EROLABS
 bool fetch_windows_zip_url(const char *game_id, char *out_url, size_t max_url_len) {
-    char cmd[512];
-    // Собираем домен по частям во избежание обрезки парсерами при копировании
-    snprintf(cmd, sizeof(cmd),
-             "curl -sX POST \"https://www.%s.%s/api/getSingleHGame\" -d \"lang=en&id=%s\"",
-             "ero-labs", "com", game_id);
-
     size_t json_len = 0;
-    uint8_t *json = run_curl_binary(cmd, &json_len);
+    uint8_t *json = NULL;
+
+#ifdef _WIN32
+    if (use_winhttp) {
+        char api_url[128], post_data[64];
+        snprintf(api_url, sizeof(api_url), "https://www.%s.%s/api/getSingleHGame", "ero-labs", "com");
+        snprintf(post_data, sizeof(post_data), "lang=en&id=%s", game_id);
+        json = winhttp_request("POST", api_url, "Content-Type: application/x-www-form-urlencoded\r\n",
+                               post_data, &json_len, NULL, NULL);
+    } else
+#endif
+    {
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd),
+                 "curl -sX POST \"https://www.%s.%s/api/getSingleHGame\" -d \"lang=en&id=%s\"",
+                 "ero-labs", "com", game_id);
+        json = run_curl_binary(cmd, &json_len);
+    }
+
     if (!json || json_len == 0) return false;
 
     const char *key = "\"windows_url\":\"";
@@ -129,6 +215,15 @@ bool fetch_windows_zip_url(const char *game_id, char *out_url, size_t max_url_le
 
 // 2. Проверка размера архива и поддержки Range-запросов
 bool check_remote_zip(const char *url, uint64_t *content_length, bool *supports_range) {
+#ifdef _WIN32
+    if (use_winhttp) {
+        *content_length = 0;
+        *supports_range = false;
+        uint8_t* dummy = winhttp_request("HEAD", url, NULL, NULL, NULL, content_length, supports_range);
+        free(dummy);
+        return (*content_length > 0);
+    }
+#endif
     char cmd[1024];
     snprintf(cmd, sizeof(cmd), "curl -sIL \"%s\"", url);
     FILE *pipe = POPEN(cmd, "r");
@@ -151,6 +246,19 @@ bool check_remote_zip(const char *url, uint64_t *content_length, bool *supports_
 
 // 3. Скачивание байтового диапазона по HTTP Range
 uint8_t* fetch_http_range(const char *url, uint64_t start, uint64_t end, bool from_tail, size_t *out_len) {
+#ifdef _WIN32
+    if (use_winhttp) {
+        char hdr[128];
+        if (from_tail) {
+            snprintf(hdr, sizeof(hdr), "Range: bytes=-%llu\r\n", (unsigned long long)end);
+        }
+        else {
+            snprintf(hdr, sizeof(hdr), "Range: bytes=%llu-%llu\r\n",
+                (unsigned long long)start, (unsigned long long)end);
+        }
+        return winhttp_request("GET", url, hdr, NULL, out_len, NULL, NULL);
+    }
+#endif
     char cmd[1024];
     if (from_tail) {
         snprintf(cmd, sizeof(cmd), "curl -sL -r -%llu \"%s\"", (unsigned long long)end, url);
@@ -164,6 +272,12 @@ uint8_t* fetch_http_range(const char *url, uint64_t start, uint64_t end, bool fr
 int run_patcher(void) {
     const char* GAME_ID = "283"; // Muv-Luv Girls Garden X
     char zip_url[1024] = { 0 };
+
+#ifdef _WIN32
+    if (system("curl --version >nul 2>&1") != 0) {
+        use_winhttp = true;
+    }
+#endif
 
     printf("[1/4] Fetching latest client URL from EROLABS (ID: %s)...\n", GAME_ID);
     if (!fetch_windows_zip_url(GAME_ID, zip_url, sizeof(zip_url))) {
@@ -358,14 +472,15 @@ int run_patcher(void) {
         fclose(cfg);
     }
     if (task_count > 0) {
-        FILE* pipe = POPEN("curl -K ggau_dl.cfg", "rb");
-        if (!pipe) {
-            printf("Error: Failed to start curl.\n");
-            remove("ggau_dl.cfg");
-            free(tasks);
-            free(cd_alloc);
-            free(tail_data);
-            return 1;
+        FILE* pipe = NULL;
+        if (!use_winhttp) {
+            pipe = POPEN("curl -K ggau_dl.cfg", "rb");
+            if (!pipe) {
+                printf("Error: Failed to start curl.\n");
+                remove("ggau_dl.cfg");
+                free(tasks); free(cd_alloc); free(tail_data);
+                return 1;
+            }
         }
 
         for (uint32_t i = 0; i < task_count; i++) {
@@ -376,17 +491,23 @@ int run_patcher(void) {
                 i + 1, task_count, t->rel_path, t->comp_size / (1024.0 * 1024.0));
             fflush(stdout);
 
-            uint8_t* chunk = (uint8_t*)malloc(expected_chunk);
-            if (!chunk) {
-                printf("OUT OF MEMORY!\n");
-                break;
-            }
-
+            uint8_t* chunk = NULL;
             size_t total_read = 0;
-            while (total_read < expected_chunk) {
-                size_t n = fread(chunk + total_read, 1, expected_chunk - total_read, pipe);
-                if (n == 0) break;
-                total_read += n;
+
+#ifdef _WIN32
+            if (use_winhttp) {
+                chunk = fetch_http_range(zip_url, t->fetch_start, t->fetch_end, false, &total_read);
+            }
+            else
+#endif
+            {
+                chunk = (uint8_t*)malloc(expected_chunk);
+                if (!chunk) { printf("OUT OF MEMORY!\n"); break; }
+                while (total_read < expected_chunk) {
+                    size_t n = fread(chunk + total_read, 1, expected_chunk - total_read, pipe);
+                    if (n == 0) break;
+                    total_read += n;
+                }
             }
 
             if (total_read < 30 || *(uint32_t*)chunk != 0x04034b50) {
@@ -436,7 +557,7 @@ int run_patcher(void) {
             }
         }
 
-        PCLOSE(pipe);
+        if (pipe) PCLOSE(pipe);
         remove("ggau_dl.cfg");
     }
 
