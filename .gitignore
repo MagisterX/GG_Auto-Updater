@@ -1,0 +1,5 @@
+*.exe
+*.obj
+*.res
+ggau_dl.cfg
+.vs/
