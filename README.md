@@ -5,7 +5,7 @@ Downloads and extracts only modified files instead of re-downloading the entire 
 
 ## Usage
 1. Download `GGAU.exe` from the [Releases](../../releases) page or build yourself.
-2. Place `GGAU.exe` into your game folder (next to `muv_luv_girlsgarden_cl.exe`).
+2. Place `GGAU.exe` into your game folder (next to `muv_luv_girlsgardenx_cl.exe`).
 3. Run `GGAU.exe`.
 
 ## License
