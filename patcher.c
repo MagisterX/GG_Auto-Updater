@@ -269,7 +269,30 @@ uint8_t* fetch_http_range(const char *url, uint64_t start, uint64_t end, bool fr
     return run_curl_binary(cmd, out_len);
 }
 
+int InstallCheck() {
+    struct stat st;
+    bool game_found = (stat("muv_luv_girlsgardenx_cl_Data", &st) == 0 && (st.st_mode & S_IFDIR)) ||
+        (stat("muv_luv_girlsgarden_cl_Data", &st) == 0 && (st.st_mode & S_IFDIR));
+
+    if (!game_found) {
+        printf("\n[!] Game folder not found in current directory.\n");
+        printf("    Do you want to install the full game here? [Y/N]: ");
+        int ch = getchar();
+        if (ch != 'y' && ch != 'Y') {
+            printf("Installation cancelled.\n");
+            return 2;
+        }
+        // Очищаем остаток строки в буфере ввода, чтобы не сработало ожидание в конце main()
+        while (ch != '\n' && ch != EOF) ch = getchar();
+    }
+    return 0;
+}
+
 int run_patcher(void) {
+    int startCheck = InstallCheck();
+    if (startCheck != 0)
+        return startCheck;
+
     const char* GAME_ID = "283"; // Muv-Luv Girls Garden X
     char zip_url[1024] = { 0 };
 
